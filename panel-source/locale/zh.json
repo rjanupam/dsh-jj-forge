@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "JJ 变更请求面板",
+    "description": "显示会话的变更请求，并标识其原生 Jujutsu 工作区。"
+  }
+}

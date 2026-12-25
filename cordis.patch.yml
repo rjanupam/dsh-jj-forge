@@ -1,0 +1,13 @@
+- insert:
+    - id: jj-worktree
+      name: '@local/dsh-jj-forge/worktree'
+    - id: jj-tool-worktree
+      name: '@local/dsh-jj-forge/tool'
+    - id: forge
+      name: '@deepseek-ai/dsh-experimental-forge'
+    - id: forge-github
+      name: '@deepseek-ai/dsh-experimental-forge-github'
+    - id: forge-session
+      name: '@deepseek-ai/dsh-experimental-forge-session'
+    - id: jj-forge-panel
+      name: '@local/dsh-jj-forge-panel'

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Panneau JJ des demandes de modification",
+    "description": "Affiche les demandes de modification d'une session et identifie son espace de travail Jujutsu natif."
+  }
+}

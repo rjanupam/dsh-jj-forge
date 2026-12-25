@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "JJ workspaces & change requests",
+    "description": "Use native Jujutsu workspaces with the Forge change request panel and workspace controls."
+  }
+}

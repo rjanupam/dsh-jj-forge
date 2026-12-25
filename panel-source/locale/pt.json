@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Painel JJ de solicitações de alteração",
+    "description": "Mostra as solicitações de alteração de uma sessão e identifica seu workspace nativo do Jujutsu."
+  }
+}

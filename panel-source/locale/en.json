@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "JJ change request panel",
+    "description": "Shows a Session's change requests and identifies its native Jujutsu workspace."
+  }
+}
