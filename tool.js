@@ -35,7 +35,7 @@ const EXITED_SCHEMA = {
 export function apply(ctx) {
   ctx.tools.register(defineTool({
     name: 'enter_worktree',
-    description: 'Change this session\'s working directory to a Jujutsu workspace of the repository it is in. An existing workspace named name is entered as it is. Otherwise a new native JJ workspace is created from a local revision or bookmark. exit_worktree returns to the source workspace.',
+    description: 'Change this session\'s working directory to a Jujutsu workspace of the repository it is in. An existing workspace named name is entered as it is; if its directory was deleted, it is recreated at the workspace\'s last recorded commit. Otherwise a new native JJ workspace is created from a local revision or bookmark. exit_worktree returns to the main checkout.',
     parameters: {
       name: { type: 'string', description: 'Workspace to enter, also its directory name: a few lowercase words joined by hyphens that describe the task, such as fix-login-retry. Omit to create a workspace with a generated name.' },
       from: { type: 'string', description: 'Local JJ revision or bookmark a new workspace starts from. Omit to use the source workspace\'s parent revisions; no fetch is performed. Fails when the workspace already exists.' },
@@ -61,7 +61,7 @@ export function apply(ctx) {
   }))
   ctx.tools.register(defineTool({
     name: 'exit_worktree',
-    description: 'Change this session\'s working directory from the Jujutsu workspace it is in back to the checkout it entered that workspace from, and report the workspace left. The workspace remains on disk.',
+    description: 'Change this session\'s working directory from the Jujutsu workspace it is in back to the repository\'s main checkout, and report the workspace left. The workspace remains on disk.',
     parameters: {},
     output: {
       schema: EXITED_SCHEMA,

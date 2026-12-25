@@ -27,6 +27,9 @@
     "locale/tool/*.json",
     "panel-source"
   ],
+  "scripts": {
+    "test": "node --test test/workspaces.mjs"
+  },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.20.1",
     "@deepseek-ai/dsh-experimental-forge": "0.3.0-rc.4",

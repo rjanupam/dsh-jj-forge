@@ -3,7 +3,7 @@ import z from '@deepseek-ai/schemastery'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { CREATED_RECORD, WorktreeError, worktreeProjection } from '@deepseek-ai/dsh-experimental-worktree'
 import { randomBytes } from 'node:crypto'
-import { isAbsolute, relative, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 /** Plugin record type of an existing checkout the Session entered. */
 const ENTERED_RECORD = 'plugin:worktree/entered'
@@ -26,6 +26,7 @@ export default class JjWorktreeService extends Service {
     directory: z.string().default('.agents/workspaces'),
     jjCommand: z.string().default('jj'),
     nodeCommand: z.string().default('node'),
+    gitCommand: z.string().default('git'),
     timeoutMs: z.number().default(300_000),
     graceMs: z.number().default(3_000),
     maxOutputBytes: z.number().default(65_536),
@@ -35,7 +36,7 @@ export default class JjWorktreeService extends Service {
     super(ctx, 'worktrees')
     this.config = config
     if (!relativePath(config.directory)) throw new Error('jj-worktree: directory must be relative and contain no dot segments')
-    if (config.jjCommand.trim() === '' || config.nodeCommand.trim() === '') throw new Error('jj-worktree: executable names must not be empty')
+    if ([config.jjCommand, config.nodeCommand, config.gitCommand].some(command => command.trim() === '')) throw new Error('jj-worktree: executable names must not be empty')
     for (const key of ['timeoutMs', 'graceMs', 'maxOutputBytes']) {
       if (!Number.isSafeInteger(config[key]) || config[key] <= 0) throw new Error(`jj-worktree: ${key} must be a positive integer`)
     }
@@ -68,32 +69,31 @@ export default class JjWorktreeService extends Service {
     }
     const cwd = await this.ctx.workingDirectory.ensure(agent, operation)
     const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
-    const rootText = await this.run(policy, cwd, ['root'], operation)
-    const rootTarget = await this.ctx.fs.resolve(rootText.trim(), { cwd, signal: operation })
-    const repositoryRoot = this.ctx.fs.processPath(rootTarget)
-    const poolTarget = await this.ctx.fs.resolve(this.config.directory, { cwd: repositoryRoot, signal: operation })
-    const pool = this.ctx.fs.processPath(poolTarget)
+    const checkoutRoot = await this.checkoutRoot(policy, cwd, operation)
+    const repositoryRoot = await this.mainRoot(checkoutRoot, operation)
+    const pool = await this.poolPath(repositoryRoot, operation)
     const pathTarget = await this.ctx.fs.resolve(name, { cwd: pool, signal: operation })
     const path = this.ctx.fs.processPath(pathTarget)
     if (await this.ctx.fs.lstat(path, undefined, operation) !== undefined) {
       throw new WorktreeError(`JJ workspace path already exists: ${path}`, 'WORKTREE_ALREADY_EXISTS')
     }
 
-    const baseCommit = await this.resolveBase(policy, cwd, request.from, operation)
+    const bases = await this.resolveBases(policy, cwd, request.from, operation)
     await this.preparePool(policy, repositoryRoot, pool, operation)
-    const args = ['workspace', 'add', '--name', name]
-    if (request.from !== undefined) args.push(`--revision=${request.from}`)
-    args.push(path)
+    // Always explicit: JJ's own default is the closest immutable ancestor, which is the empty root commit without a remote.
+    const args = ['workspace', 'add', '--name', name, ...bases.map(base => `--revision=${base}`), path]
     onPhase?.('checkout')
-    await this.run(policy, repositoryRoot, args, operation)
+    await this.dropMissingGitWorktree(policy, repositoryRoot, path, operation)
+    // Run in the calling checkout, whose sparse patterns JJ copies.
+    await this.run(policy, checkoutRoot, args, operation)
     operation.throwIfAborted()
     const canonicalPath = await this.ctx.workingDirectory.set(agent, path, operation)
-    const created = { path: canonicalPath, branch: name, baseCommit, repositoryRoot }
+    const created = { path: canonicalPath, branch: name, baseCommit: bases[0], repositoryRoot }
     appendPluginRecord(agent.session, CREATED_RECORD, created)
     return created
   }
 
-  /** Enter an existing JJ workspace in the workspace pool of the current checkout. */
+  /** Enter an existing JJ workspace of the repository, recreating its directory when it is missing. */
   async enter(agent, request, signal) {
     const operation = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     operation.throwIfAborted()
@@ -105,20 +105,16 @@ export default class JjWorktreeService extends Service {
     if (!validName(name)) throw new WorktreeError('JJ workspace name must contain letters, digits, dots, underscores, or hyphens', 'WORKTREE_INVALID_ARGUMENT')
     const cwd = await this.ctx.workingDirectory.ensure(agent, operation)
     const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
-    const rootText = await this.run(policy, cwd, ['root'], operation)
-    const rootTarget = await this.ctx.fs.resolve(rootText.trim(), { cwd, signal: operation })
-    const repositoryRoot = this.ctx.fs.processPath(rootTarget)
-    const listed = await this.run(policy, repositoryRoot, ['workspace', 'list', '-T', 'name ++ "\\n"'], operation)
-    const names = listed.split(/\r?\n/).map(entry => entry.trim()).filter(Boolean)
-    if (!names.includes(name)) {
+    const repositoryRoot = await this.mainRoot(await this.checkoutRoot(policy, cwd, operation), operation)
+    if (!await this.registered(policy, repositoryRoot, name, operation)) {
       throw new WorktreeError(`cannot enter JJ workspace ${JSON.stringify(name)}: it is not registered in this repository`, 'WORKTREE_NOT_FOUND')
     }
-    const poolTarget = await this.ctx.fs.resolve(this.config.directory, { cwd: repositoryRoot, signal: operation })
-    const pool = this.ctx.fs.processPath(poolTarget)
-    const pathTarget = await this.ctx.fs.resolve(name, { cwd: pool, signal: operation })
-    const path = this.ctx.fs.processPath(pathTarget)
+    const path = await this.workspacePath(policy, repositoryRoot, name, operation)
+    if (path === repositoryRoot) {
+      throw new WorktreeError(`JJ workspace ${JSON.stringify(name)} is the main checkout; use exit_worktree to return to it`, 'WORKTREE_INVALID_ARGUMENT')
+    }
     if (await this.ctx.fs.lstat(path, undefined, operation) === undefined) {
-      throw new WorktreeError(`cannot enter JJ workspace ${JSON.stringify(name)}: ${path} does not exist`, 'WORKTREE_NOT_FOUND')
+      await this.recreate(policy, repositoryRoot, { name, path }, operation)
     }
     const canonicalPath = await this.ctx.workingDirectory.set(agent, path, operation)
     const entered = { path: canonicalPath, branch: name, repositoryRoot }
@@ -147,7 +143,7 @@ export default class JjWorktreeService extends Service {
     return left
   }
 
-  /** Restore a missing workspace directory from its recorded JJ commit. */
+  /** Restore a missing workspace directory at the last commit JJ recorded for it. */
   async restore(agent, request, signal, onPhase) {
     const operation = signal === undefined ? this.lifetime.signal : AbortSignal.any([this.lifetime.signal, signal])
     operation.throwIfAborted()
@@ -163,16 +159,124 @@ export default class JjWorktreeService extends Service {
     if (await this.ctx.fs.lstat(request.path, undefined, operation) !== undefined) {
       throw new WorktreeError(`JJ workspace path already exists: ${request.path}`, 'WORKTREE_ALREADY_EXISTS')
     }
-    const policy = this.ctx.sandboxPolicy.resolve({ session: agent.session })
-    await this.run(policy, request.repositoryRoot, ['workspace', 'forget', request.branch], operation)
-    const poolTarget = await this.ctx.fs.resolve(this.config.directory, { cwd: request.repositoryRoot, signal: operation })
-    const pool = this.ctx.fs.processPath(poolTarget)
-    await this.preparePool(policy, request.repositoryRoot, pool, operation)
-    onPhase?.('checkout')
-    await this.run(policy, request.repositoryRoot, [
-      'workspace', 'add', '--name', request.branch, `--revision=${request.baseCommit}`, request.path,
-    ], operation)
+    const repositoryRoot = await this.mainRoot(request.repositoryRoot, operation)
+    // The Session's own root may be the missing directory, so confine to the source checkout, as Forge does.
+    const policy = { ...this.ctx.sandboxPolicy.resolve({ session: agent.session }), workspaceRoot: repositoryRoot }
+    await this.recreate(policy, repositoryRoot, {
+      name: request.branch, path: request.path, baseCommit: request.baseCommit,
+    }, operation, onPhase)
     return { path: request.path, branchRecreated: false }
+  }
+
+  /**
+   * Recreate a missing workspace directory where its work left off. `baseCommit` is used only when JJ no
+   * longer knows the workspace. A failure after the workspace was forgotten puts its registration back,
+   * so a retry still finds its latest commit.
+   */
+  async recreate(policy, repositoryRoot, { name, path, baseCommit }, operation, onPhase) {
+    const known = await this.registered(policy, repositoryRoot, name, operation)
+    const target = known
+      ? await this.lastPosition(policy, repositoryRoot, name, operation)
+      : { revisions: [baseCommit], edit: undefined }
+    const pool = await this.poolPath(repositoryRoot, operation)
+    if (dirname(path) === pool) await this.preparePool(policy, repositoryRoot, pool, operation)
+    onPhase?.('checkout')
+    await this.dropMissingGitWorktree(policy, repositoryRoot, path, operation)
+    try {
+      if (known) await this.run(policy, repositoryRoot, ['workspace', 'forget', name], operation)
+      await this.run(policy, repositoryRoot, [
+        'workspace', 'add', '--name', name, ...target.revisions.map(revision => `--revision=${revision}`), path,
+      ], operation)
+    } catch (error) {
+      if (known) await this.undoForget(policy, repositoryRoot, name)
+      throw error
+    }
+    if (target.edit === undefined) return
+    try {
+      await this.run(policy, path, ['edit', target.edit], operation)
+    } catch {
+      // The files are already there, on top of the commit, when JJ refuses to edit it (such as an immutable one).
+      operation.throwIfAborted()
+    }
+  }
+
+  /** Where to recreate a workspace: on its working-copy commit, or on that commit's parents when it is blank. */
+  async lastPosition(policy, repositoryRoot, name, operation) {
+    const current = `${JSON.stringify(name)}@`
+    const text = await this.run(policy, repositoryRoot, [
+      'log', '--no-graph', `--revisions=${current}`, '-T', 'commit_id ++ if(empty && !description, " blank") ++ "\\n"',
+    ], operation)
+    const [commit, blank] = text.trim().split(' ')
+    if (blank === undefined) return { revisions: [commit], edit: commit }
+    return { revisions: await this.commits(policy, repositoryRoot, `${current}-`, operation), edit: undefined }
+  }
+
+  /** Revert the operation that forgot a workspace, unless the workspace is registered again. Best effort. */
+  async undoForget(policy, repositoryRoot, name) {
+    // The caller's signal may be the reason for the failure; the command timeout still applies.
+    const signal = new AbortController().signal
+    try {
+      if (await this.registered(policy, repositoryRoot, name, signal)) return
+      const log = await this.run(policy, repositoryRoot, [
+        'op', 'log', '--no-graph', '--limit=20', '-T', 'id ++ " " ++ description.first_line() ++ "\\n"',
+      ], signal)
+      const forgot = lines(log).find(line => line.endsWith(` forget workspace ${name}`))
+      if (forgot !== undefined) await this.run(policy, repositoryRoot, ['op', 'revert', forgot.split(' ')[0]], signal)
+    } catch {
+      // The original failure is the one to report.
+    }
+  }
+
+  /** Whether JJ has a workspace of this name. */
+  async registered(policy, repositoryRoot, name, signal) {
+    return lines(await this.run(policy, repositoryRoot, ['workspace', 'list', '-T', 'name ++ "\\n"'], signal)).includes(name)
+  }
+
+  /** Root of the checkout containing `cwd`, which may itself be a secondary workspace. */
+  async checkoutRoot(policy, cwd, signal) {
+    const text = await this.run(policy, cwd, ['root'], signal)
+    return this.ctx.fs.processPath(await this.ctx.fs.resolve(text.trim(), { cwd, signal }))
+  }
+
+  /** Main checkout of the repository: a secondary workspace has a `.jj/repo` file pointing at the main `.jj/repo`. */
+  async mainRoot(checkoutRoot, signal) {
+    const pointer = resolve(checkoutRoot, '.jj', 'repo')
+    if ((await this.ctx.fs.lstat(pointer, undefined, signal))?.type !== 'file') return checkoutRoot
+    const text = await this.ctx.fs.readText(await this.ctx.fs.resolve(pointer, { signal }), signal)
+    const repository = resolve(dirname(pointer), text.replace(/\r?\n$/, ''))
+    return this.ctx.fs.processPath(await this.ctx.fs.resolve(dirname(dirname(repository)), { signal }))
+  }
+
+  async poolPath(repositoryRoot, signal) {
+    return this.ctx.fs.processPath(await this.ctx.fs.resolve(this.config.directory, { cwd: repositoryRoot, signal }))
+  }
+
+  /** Directory JJ recorded for a workspace; one without a recorded path is looked up in the pool. */
+  async workspacePath(policy, repositoryRoot, name, signal) {
+    let recorded = ''
+    try {
+      recorded = (await this.run(policy, repositoryRoot, ['workspace', 'root', '--name', name], signal)).replace(/\r?\n$/, '')
+    } catch {
+      signal.throwIfAborted()
+    }
+    const target = await this.ctx.fs.resolve(recorded || name, {
+      cwd: recorded ? repositoryRoot : await this.poolPath(repositoryRoot, signal), signal,
+    })
+    return this.ctx.fs.processPath(target)
+  }
+
+  /**
+   * Drop Git's registration of a worktree whose directory is gone; in a colocated repository it makes
+   * `jj workspace add` fail. Call only when `path` does not exist. Without Git there is nothing to drop.
+   */
+  async dropMissingGitWorktree(policy, repositoryRoot, path, signal) {
+    try {
+      const listed = await this.exec(policy, repositoryRoot, this.config.gitCommand, ['worktree', 'list', '--porcelain', '-z'], signal)
+      if (!listed.split('\0').includes(`worktree ${path}`)) return
+      await this.exec(policy, repositoryRoot, this.config.gitCommand, ['worktree', 'remove', '--force', path], signal)
+    } catch {
+      signal.throwIfAborted()
+    }
   }
 
   /** JJ workspaces are retained on archive; Forge can query cleanup through this compatible no-op. */
@@ -186,27 +290,33 @@ export default class JjWorktreeService extends Service {
     finally { this.pending.delete(operation) }
   }
 
-  async resolveBase(policy, cwd, from, signal) {
+  /** Commits a new workspace starts from: those of `from`, or the calling checkout's parents. */
+  async resolveBases(policy, cwd, from, signal) {
     const revision = from === undefined ? '@-' : from
-    const value = await this.run(policy, cwd, ['log', '--no-graph', `--revisions=${revision}`, '-T', 'commit_id ++ "\\n"'], signal)
-    const base = value.split(/\r?\n/).find(line => line.length > 0)
-    if (base === undefined) throw new WorktreeError(`JJ revision did not resolve to a commit: ${revision}`, 'WORKTREE_COMMAND_FAILED')
-    return base
+    const bases = await this.commits(policy, cwd, revision, signal)
+    if (bases.length === 0) throw new WorktreeError(`JJ revision did not resolve to a commit: ${revision}`, 'WORKTREE_COMMAND_FAILED')
+    return bases
+  }
+
+  /** Commit ids a revset resolves to. */
+  async commits(policy, cwd, revset, signal) {
+    return lines(await this.run(policy, cwd, ['log', '--no-graph', `--revisions=${revset}`, '-T', 'commit_id ++ "\\n"'], signal))
   }
 
   async preparePool(policy, root, pool, signal) {
-    await this.run(policy, root, [this.config.nodeCommand, '--input-type=module', '-e', PREPARE_POOL, pool], signal)
+    await this.exec(policy, root, this.config.nodeCommand, ['--input-type=module', '-e', PREPARE_POOL, pool], signal)
   }
 
+  /** Run one JJ command and return its stdout. */
   async run(policy, cwd, args, signal) {
+    return await this.exec(policy, cwd, this.config.jjCommand, ['--config', 'signing.behavior=drop', ...args], signal)
+  }
+
+  /** Run one command under the Session's sandbox policy and return its stdout. */
+  async exec(policy, cwd, executableName, commandArgs, signal) {
     const timeout = AbortSignal.timeout(this.config.timeoutMs)
     const commandSignal = AbortSignal.any([signal, timeout])
     commandSignal.throwIfAborted()
-    const isNode = args[0] === this.config.nodeCommand
-    const executableName = isNode ? this.config.nodeCommand : this.config.jjCommand
-    const commandArgs = isNode
-      ? args.slice(1)
-      : ['--config', 'signing.behavior=drop', ...args]
     const executable = await this.ctx.subprocess.resolveExecutable(executableName, undefined, commandSignal)
     const command = [executable, ...commandArgs]
     const argv = policy.mode === 'danger-full-access'
@@ -229,15 +339,20 @@ export default class JjWorktreeService extends Service {
       const stdout = child.collected.stdout.readFrom(0)
       const stderr = child.collected.stderr.readFrom(0)
       if (outcome.exitCode !== 0) {
-        throw new WorktreeError(`jj command failed (${outcome.signal ?? outcome.exitCode}): ${stderr.text.trim()}`, 'WORKTREE_COMMAND_FAILED')
+        throw new WorktreeError(`${executableName} command failed (${outcome.signal ?? outcome.exitCode}): ${stderr.text.trim()}`, 'WORKTREE_COMMAND_FAILED')
       }
-      if (stdout.lossy || stderr.lossy) throw new WorktreeError('JJ command output exceeded the configured size limit', 'WORKTREE_OUTPUT_TOO_LARGE')
+      if (stdout.lossy || stderr.lossy) throw new WorktreeError(`${executableName} command output exceeded the configured size limit`, 'WORKTREE_OUTPUT_TOO_LARGE')
       return stdout.text
     } finally {
       child.terminate()
       await child.waitForExit()
     }
   }
+}
+
+/** Non-empty trimmed lines of command output. */
+function lines(text) {
+  return text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
 }
 
 function validName(name) {
